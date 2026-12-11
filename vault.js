@@ -59,5 +59,5 @@ const Kura = (() => {
     if(await digest(bytes)!==meta.hash)throw Error('読み戻し検証に失敗しました。');
     return {meta,bytes};
   }
-  return {max,digest,unlock,pack,read,create,lookup};
+  return {max,digest,unlock,pack,read,create,lookup,seal,open,derive,write,rand,hex};
 })();
