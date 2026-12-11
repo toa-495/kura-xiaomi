@@ -6,13 +6,19 @@ const typeOf=name=>types[name.toLowerCase().split('.').pop()]||'';
 const recent='@recent', rootId='root';
 const state={parent:null,vault:null,cfg:null,key:null,mode:'',code:'',side:'outer',outer:recent,inner:recent,roots:[],dirs:[],media:[],files:[],publicDirs:[],seen:null,skips:0};
 let busy=false,epoch=0,dialogPicker=false,wantLock=false,paint=false,gesture=null,view=null,viewerURL='',streamToken='',reply=null;
-let items=[],sel=new Set(),urls=[];
+let items=[],sel=new Set(),urls=[],page=0;
+const pageSize=120;let scanJob=null;
+function stopScan(message=''){if(scanJob){scanJob.cancelled=true;scanJob=null} $('scanStatus').textContent=message;$('stopScan').hidden=true;}
+function timed(p,ms=5000){let t;return Promise.race([Promise.resolve(p),new Promise((_,reject)=>{t=setTimeout(()=>reject(new DOMException('フォルダ読み込みがタイムアウトしました。','TimeoutError')),ms)})]).finally(()=>clearTimeout(t))}
+async function* entries(h){const it=h.values()[Symbol.asyncIterator]();while(true){const r=await timed(it.next());if(r.done)return;yield r.value}}
+function scanGuard(job){if(job.cancelled||job!==scanJob||job.epoch!==epoch||!state.key)throw new DOMException('読み込み中止','AbortError')}
+const pause=()=>new Promise(r=>setTimeout(r,0));
 const say=s=>{$('status').textContent=s};
 const err=e=>({AbortError:'操作を中止しました。',NotAllowedError:'フォルダのアクセス許可が必要です。',OperationError:'PIN・復旧コード・旧パスフレーズが違うか、データが破損しています。',QuotaExceededError:'端末の空き容量が足りません。'}[e.name]||e.message||e.name);
 function guard(){if(wantLock||!state.key)throw Error('画面が閉じられたため処理を中断しました。')}
 const exclusive=fn=>navigator.locks.request('kura-xiaomi-v1',{ifAvailable:true},l=>{if(!l)throw Error('別のタブが処理中です。');return fn()});
 function act(fn){return async(...args)=>{
-  if(busy)return;busy=true;$('work').setAttribute('aria-busy','true');
+  if(busy)return;busy=true;stopScan();$('work').setAttribute('aria-busy','true');
   try{await fn(...args)}catch(e){say(err(e))}finally{busy=false;$('work').removeAttribute('aria-busy');if(wantLock){wantLock=false;await lock()}}
 }}
 function ask(title,text,button,label='',password=false){
@@ -32,7 +38,7 @@ function resetGrid(){urls.forEach(u=>URL.revokeObjectURL(u));urls=[];items=[];se
 function closeView(){if($('viewer').open)$('viewer').close();$('preview').replaceChildren();$('viewName').textContent=$('viewPath').textContent='';if(viewerURL)URL.revokeObjectURL(viewerURL);view=null;viewerURL=streamToken=''}
 function clearFields(){for(const id of ['pin','repeat','code','proof'])$(id).value='';state.code='';$('newCode').textContent=''}
 async function lock(){
-  epoch++;reply?.(false);closeView();resetGrid();clearFields();Object.assign(state,{key:null,side:'outer',outer:recent,inner:recent,dirs:[],files:[],media:[],roots:[],publicDirs:[],seen:null});gesture=null;paint=false;
+  epoch++;stopScan();page=0;reply?.(false);closeView();resetGrid();clearFields();Object.assign(state,{key:null,side:'outer',outer:recent,inner:recent,dirs:[],files:[],media:[],roots:[],publicDirs:[],seen:null});gesture=null;paint=false;
   for(const id of ['folders','location','dest'])$(id).replaceChildren();
   $('title').textContent='';$('where').textContent='';$('work').hidden=$('lock').hidden=true;$('setup').hidden=false;$('settings').open=false;
   authUI(state.cfg?'unlock':'pick');say('金庫をロックしました。');
@@ -75,8 +81,8 @@ $('enter').onclick=act(async()=>{
   await Storage.set('home',{id:cfg.id,parent:state.parent});
   state.cfg=cfg;state.key=key;
  });
- clearFields();state.roots=await Storage.get('roots:'+state.cfg.id)||[];state.side='outer';state.outer=state.inner=recent;
- $('lock').hidden=$('work').hidden=false;$('setup').hidden=true;say('');await refresh();
+ clearFields();state.roots=await Storage.get('roots:'+state.cfg.id)||[];state.side='outer';state.outer=state.inner=recent;page=0;state.dirs=[{handle:state.vault,id:rootId,path:[],parent:null}];
+ $('lock').hidden=$('work').hidden=false;$('setup').hidden=true;say('');draw();await refresh();
 });
 $('pin').onkeydown=e=>{if(e.key==='Enter'&&state.mode==='unlock')$('enter').click()};
 $('lock').onclick=()=>{if(busy){wantLock=true;reply?.(false)}else void lock()};
@@ -89,65 +95,79 @@ async function initialize(){
  }
 }
 const publicPath=(id,path)=>JSON.stringify([id,path]);
-async function scanOuter(){
- const result=[],dirs=[];let skipped=0;const seenKey='seen:'+state.cfg.id;
- // First scan of a directory seeds dates from the filesystem. Later discoveries use the scan date.
- const prior=await Storage.get(seenKey);const seen=prior?JSON.parse(dec.decode(await Kura.open(state.key,prior,'recent-index'))):{};
- const updated={...seen};const now=Date.now();let changed=false;
+async function scanOuter(job){
+ const result=[],dirs=[];let skipped=0,visited=0,partial=false;const key=state.key,roots=[...state.roots],seenKey='seen:'+state.cfg.id;
+ const prior=await timed(Storage.get(seenKey));scanGuard(job);
+ let seen={};try{if(prior)seen=JSON.parse(dec.decode(await Kura.open(key,prior,'recent-index')))}catch{seen={}}
+ const updated={...seen};const now=Date.now(),deadline=now+45000;
+ function check(){scanGuard(job);if(Date.now()>deadline||visited>=20000){partial=true;throw new DOMException('読み込み上限','TimeoutError')}}
  async function walk(handle,root,path){
-   guard();const id=publicPath(root.id,path),label=[root.handle.name,...path].join(' / ');dirs.push({id,label,handle});
-   const baseline=seen[id];const names=Object.create(null);
-   for await(const h of handle.values()){
-    guard();if(h.name.startsWith('.')||h.name==='Kura-Xiaomi')continue;
-    if(h.kind==='directory'){try{await walk(h,root,[...path,h.name])}catch(e){guard();if(!['NotFoundError','NotAllowedError'].includes(e.name))throw e;skipped++}continue}
-    const type=typeOf(h.name);if(!type)continue;
-    try{const f=await h.getFile();const sig=f.size+'/'+f.lastModified;const prev=baseline&&Object.hasOwn(baseline,h.name)?baseline[h.name]:null;
-     const stamp=prev?.[0]===sig?prev[1]:baseline?now:f.lastModified;
-     names[h.name]=[sig,stamp];result.push({name:h.name,type,file:f,handle:h,parent:handle,folder:id,path:label,date:stamp});
-    }catch(e){if(!['NotFoundError','NotAllowedError'].includes(e.name))throw e;skipped++}
-   }
-   if(JSON.stringify(names)!==JSON.stringify(baseline)){updated[id]=names;changed=true}
+   check();if(path.length>32){skipped++;return}
+   const id=publicPath(root.id,path),label=[root.handle.name,...path].join(' / ');dirs.push({id,label,handle});
+   const baseline=seen[id],names=Object.create(null);
+   try{for await(const h of entries(handle)){
+     check();visited++;if(visited%50===0){$('scanStatus').textContent='表フォルダ読み込み中：'+result.length+'件（確認 '+visited+'項目）';await pause();check()}
+     if(h.name.startsWith('.')||h.name==='Kura-Xiaomi')continue;
+     if(h.kind==='directory'){await walk(h,root,[...path,h.name]);continue}
+     const type=typeOf(h.name);if(!type)continue;
+     try{const f=await timed(h.getFile());check();const sig=f.size+'/'+f.lastModified;const prev=baseline&&Object.hasOwn(baseline,h.name)?baseline[h.name]:null;
+       const stamp=prev?.[0]===sig?prev[1]:baseline?now:f.lastModified;
+       names[h.name]=[sig,stamp];result.push({name:h.name,type,file:f,handle:h,parent:handle,folder:id,path:label,date:stamp});
+     }catch(e){scanGuard(job);if(partial)throw e;skipped++}
+   }}catch(e){scanGuard(job);if(partial)throw e;skipped++;return}
+   updated[id]=names;
  }
- for(const root of state.roots){if(!await permitted(root.handle)){skipped++;continue}await walk(root.handle,root,[])}
- if(changed){const sealed=await Kura.seal(state.key,enc.encode(JSON.stringify(updated)),'recent-index');await Storage.set(seenKey,sealed)}
- state.files=result;state.publicDirs=dirs;state.skips=skipped;
+ for(const root of roots){try{check();if(!await timed(permitted(root.handle))){skipped++;continue}await walk(root.handle,root,[])}catch(e){scanGuard(job);if(partial)break;skipped++}}
+ scanGuard(job);state.files=result;state.publicDirs=dirs;state.skips=skipped;
+ if(!sel.size&&!view&&!$('ask').open){page=0;draw()}
+ if(!partial){try{const sealed=await Kura.seal(key,enc.encode(JSON.stringify(updated)),'recent-index');scanGuard(job);await timed(Storage.set(seenKey,sealed))}catch(e){scanGuard(job);skipped++}}
+ scanGuard(job);
+ $('scanStatus').textContent=(partial?'一部の結果を表示（読み込み上限に達しました）。Cameraなど小さなフォルダを登録してください。':skipped?'読み込めない場所があります。登録解除または再選択できます。':'表フォルダの読み込み完了：'+result.length+'件')+(sel.size?' 選択解除後に表示を切り替えると最新の一覧になります。':'');
 }
+function startScan(){
+ stopScan();if(!state.key||!state.roots.length)return;
+ const job={epoch,cancelled:false};scanJob=job;$('scanStatus').textContent='表フォルダ読み込み中…';$('stopScan').hidden=false;
+ setTimeout(()=>{if(scanJob!==job)return;scanOuter(job).catch(e=>{if(scanJob===job)$('scanStatus').textContent='表フォルダを読み込めません：'+err(e)}).finally(()=>{if(scanJob===job){scanJob=null;$('stopScan').hidden=true}})},0)
+}
+$('stopScan').onclick=()=>stopScan('読み込みを中止しました。「更新」で再開できます。');
 async function scanVault(){
  const folders=[],rows=[];let broken=0;
  async function walk(handle,id,path,parent){
   guard();folders.push({handle,id,path,parent});
-  for await(const h of handle.values()){
+  for await(const h of entries(handle)){
    guard();try{
     if(h.kind==='directory'&&/^d-[0-9a-f-]+$/.test(h.name)){
-     const doc=await (await h.getFileHandle('label')).getFile();const name=dec.decode(await Kura.open(state.key,doc,h.name+'/label'));
+     const doc=await timed((async()=>await (await h.getFileHandle('label')).getFile())());const name=dec.decode(await Kura.open(state.key,doc,h.name+'/label'));
      await walk(h,h.name,[...path,name],id);
     }else if(h.kind==='file'&&/^[a-f0-9-]+\.kv2$/.test(h.name)){
-     const {meta}=await Media.open(handle,state.key,h.name);rows.push({...meta,id:h.name,parent:handle,folder:id,path:['金庫',...path].join(' / '),date:meta.added});
+     const {meta}=await timed(Media.open(handle,state.key,h.name));rows.push({...meta,id:h.name,parent:handle,folder:id,path:['金庫',...path].join(' / '),date:meta.added});
     }
    }catch{guard();broken++}
   }
  }
  await walk(state.vault,rootId,[],null);state.dirs=folders;state.media=rows;return broken;
 }
-async function refresh(){const broken=await scanVault();await scanOuter();guard();draw();if(broken||state.skips)say([broken?broken+' 件の金庫項目を読み込めませんでした。':'',state.skips?'表側に未許可または移動済みの場所があります。「表フォルダを追加」で再選択できます。':''].filter(Boolean).join(' '))}
+async function refresh(){try{const broken=await scanVault();guard();if(broken)say(broken+' 件の金庫項目を読み込めませんでした。')}catch(e){guard();say('金庫の読み込みに失敗：'+err(e))}guard();page=0;draw();startScan()}
 function options(s,rows){s.replaceChildren();for(const [v,label] of rows){const o=document.createElement('option');o.value=v;o.textContent=label;s.append(o)}}
 const vaultLabel=f=>['金庫',...f.path].join(' / ');
 function draw(){
- const outer=state.side==='outer';resetGrid();$('publicTab').setAttribute('aria-pressed',outer);$('privateTab').setAttribute('aria-pressed',!outer);
+ const outer=state.side==='outer';resetGrid();$('sourceControls').hidden=!outer;options($('sourceList'),state.roots.map(r=>[r.id,r.handle.name]));$('removeSource').disabled=!state.roots.length;$('publicTab').setAttribute('aria-pressed',outer);$('privateTab').setAttribute('aria-pressed',!outer);
  const list=outer?state.publicDirs.map(d=>[d.id,d.label]):state.dirs.map(d=>[d.id,vaultLabel(d)]);
  let loc=outer?state.outer:state.inner;if(!list.some(([v])=>v===loc))loc=recent;if(outer)state.outer=loc;else state.inner=loc;
  options($('location'),[[recent,'最近（全フォルダ）'],...list]);$('location').value=loc;
  $('title').textContent=loc===recent?'最近':(list.find(([v])=>v===loc)?.[1].split(' / ').pop()||'金庫');
  $('where').textContent=outer?(loc===recent?'許可した表フォルダを横断し、新しく見つかった順に表示します。初回は更新日時順です。':'選択したフォルダ直下の写真・動画'):(loc===recent?'金庫全体の追加日時順':'保存場所：'+(list.find(([v])=>v===loc)?.[1]||'金庫'));
  $('addSource').hidden=!outer;$('newFolder').hidden=outer;$('folders').replaceChildren();
- if(!outer&&loc!==recent)for(const f of state.dirs.filter(x=>x.parent===loc)){const b=document.createElement('button');b.textContent='▱ '+f.path.at(-1);b.onclick=()=>{if(!busy){state.inner=f.id;draw()}};$('folders').append(b)}
+ if(!outer&&loc!==recent)for(const f of state.dirs.filter(x=>x.parent===loc)){const b=document.createElement('button');b.textContent='▱ '+f.path.at(-1);b.onclick=()=>{if(!busy){state.inner=f.id;page=0;draw()}};$('folders').append(b)}
  options($('dest'),state.dirs.map(d=>[d.id,vaultLabel(d)]));$('dest').value=state.inner===recent?rootId:state.inner;
- items=(outer?state.files:state.media).filter(r=>loc===recent||r.folder===loc).sort((a,b)=>b.date-a.date||a.name.localeCompare(b.name,'ja'));
- $('total').textContent=items.length+' 件';$('transfer').textContent=outer?'金庫に入れる':'裏フォルダへ移す';paintUI();
+ const all=(outer?state.files:state.media).filter(r=>loc===recent||r.folder===loc).sort((a,b)=>b.date-a.date||a.name.localeCompare(b.name,'ja'));
+ const pages=Math.max(1,Math.ceil(all.length/pageSize));page=Math.max(0,Math.min(page,pages-1));items=all.slice(page*pageSize,(page+1)*pageSize);
+ $('pagination').hidden=pages===1;$('pageLabel').textContent=(page+1)+' / '+pages;$('prevPage').disabled=page===0;$('nextPage').disabled=page===pages-1;
+ $('total').textContent=all.length+' 件';$('selectAll').textContent=pages>1?'このページを全選択':'全選択';$('transfer').textContent=outer?'金庫に入れる':'裏フォルダへ移す';paintUI();
  const grid=$('grid');for(const [i,r] of items.entries()){
   const b=document.createElement('button');b.className='tile';b.dataset.i=i;b.setAttribute('aria-pressed',false);
   let url='';if(outer&&r.type.startsWith('image/')){url=URL.createObjectURL(r.file);urls.push(url)}else if(!outer&&r.thumb?.startsWith('data:image/jpeg;base64,'))url=r.thumb;
-  if(url){const img=new Image();img.src=url;img.alt='';img.draggable=false;img.loading='lazy';b.append(img)}else{const icon=document.createElement('span');icon.className='poster';icon.textContent=r.type.startsWith('video/')?'▷':'▧';b.append(icon)}
+  if(url){const img=new Image();img.src=url;img.alt='';img.draggable=false;img.loading='lazy';img.decoding='async';b.append(img)}else{const icon=document.createElement('span');icon.className='poster';icon.textContent=r.type.startsWith('video/')?'▷':'▧';b.append(icon)}
   const name=document.createElement('b');name.textContent=r.name;const date=document.createElement('small');date.textContent=new Date(r.date).toLocaleDateString('ja-JP')+' · '+r.path;b.append(name,date);
   b.onclick=e=>{if(busy||(paint&&e.detail!==0))return;if(outer||paint||sel.size)pick(i,!sel.has(i));else act(()=>openView(r))()};grid.append(b)
  }
@@ -160,15 +180,22 @@ $('grid').onpointerdown=e=>{const b=e.target.closest('.tile');if(!b||busy||!pain
 $('grid').onpointermove=e=>{if(!gesture||gesture.id!==e.pointerId)return;const el=document.elementFromPoint(e.clientX,e.clientY)?.closest('.tile');if(!el||!$('grid').contains(el))return;const i=+el.dataset.i;for(let j=Math.min(i,gesture.i);j<=Math.max(i,gesture.i);j++)pick(j,gesture.on);gesture.i=i};
 for(const ev of ['pointercancel','pointerup','lostpointercapture'])$('grid').addEventListener(ev,()=>gesture=null);
 $('clear').onclick=()=>{if(!busy)for(const i of [...sel])pick(i,false)};$('selectAll').onclick=()=>{if(!busy)items.forEach((_,i)=>pick(i,true))};
-function side(v){if(busy)return;say('');state.side=v;paint=false;draw()}
+function side(v){if(busy)return;say('');state.side=v;paint=false;page=0;draw()}
+function turnPage(delta){if(busy)return;if(sel.size&&!window.confirm('選択を解除してページを切り替えますか？'))return;page+=delta;draw()}
+$('prevPage').onclick=()=>turnPage(-1);$('nextPage').onclick=()=>turnPage(1);
 $('publicTab').onclick=()=>side('outer');$('privateTab').onclick=()=>side('inner');
-$('refresh').onclick=act(refresh);$('location').onchange=()=>{if(busy)return;if(state.side==='outer')state.outer=$('location').value;else state.inner=$('location').value;draw()};
+$('refresh').onclick=act(refresh);$('location').onchange=()=>{if(busy)return;if(state.side==='outer')state.outer=$('location').value;else state.inner=$('location').value;page=0;draw()};
 $('addSource').onclick=act(async()=>{
- const h=await pickDir('kura-import');if(h.name.startsWith('.')||await state.vault.resolve(h)!==null)throw Error('金庫の外の表フォルダを選んでください。');
+ const h=await pickDir('kura-import');if(h.name.startsWith('.')||await timed(state.vault.resolve(h))!==null)throw Error('金庫の外の表フォルダを選んでください。');
  const roots=[...state.roots];let replaced=false;
- for(const r of roots){if(await r.handle.isSameEntry(h)){r.handle=h;replaced=true;break}
- if(await r.handle.resolve(h)!==null||await h.resolve(r.handle)!==null)throw Error('登録済みの表フォルダと範囲が重複しています。')}
- if(!replaced)roots.push({id:crypto.randomUUID(),handle:h});await Storage.set('roots:'+state.cfg.id,roots);state.roots=roots;state.outer=recent;say('');await refresh()
+ for(const r of roots){if(await timed(r.handle.isSameEntry(h))){r.handle=h;replaced=true;break}
+ if(await timed(r.handle.resolve(h))!==null||await timed(h.resolve(r.handle))!==null)throw Error('登録済みの表フォルダと範囲が重複しています。')}
+ if(!replaced)roots.push({id:crypto.randomUUID(),handle:h});await Storage.set('roots:'+state.cfg.id,roots);state.roots=roots;state.outer=recent;page=0;say('');draw();startScan()
+});
+$('removeSource').onclick=act(async()=>{
+ const id=$('sourceList').value,r=state.roots.find(x=>x.id===id);if(!r)return;
+ if(!await ask('表フォルダの登録を解除','「'+r.handle.name+'」の登録だけを解除します。写真・動画・金庫は削除しません。','登録解除'))return;
+ const roots=state.roots.filter(x=>x.id!==id);await Storage.set('roots:'+state.cfg.id,roots);state.roots=roots;state.files=state.files.filter(x=>JSON.parse(x.folder)[0]!==id);state.publicDirs=state.publicDirs.filter(x=>JSON.parse(x.id)[0]!==id);state.outer=recent;page=0;draw();say('登録を解除しました。元ファイルは保持しています。');startScan()
 });
 $('newFolder').onclick=act(()=>exclusive(async()=>{
  const parentId=state.inner===recent?rootId:state.inner;const parent=state.dirs.find(d=>d.id===parentId);
@@ -285,6 +312,6 @@ if('serviceWorker' in navigator){
   if(status===206)headers['Content-Range']='bytes '+start+'-'+end+'/'+size;
   port.postMessage({status,headers,stream},[stream]);
  });
- navigator.serviceWorker.register('./sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{$('offline').textContent='オフライン準備完了'}).catch(()=>{$('offline').textContent='オフライン準備失敗'});
+ navigator.serviceWorker.register('./sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{$('offline').textContent='v2.0.1 · オフライン準備完了'}).catch(()=>{$('offline').textContent='オフライン準備失敗'});
 }
 initialize().catch(e=>say(err(e)));
