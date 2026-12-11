@@ -1,0 +1,1 @@
+{"name":"蔵｜端末内の写真金庫","short_name":"蔵","lang":"ja","id":"./","start_url":"./","scope":"./","display":"standalone","background_color":"#f5f6ee","theme_color":"#183d33","icons":[{"src":"icon.png","type":"image/png","sizes":"192x192"},{"src":"icon512.png","type":"image/png","sizes":"512x512"}]}
